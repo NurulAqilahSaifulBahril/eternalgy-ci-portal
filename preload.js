@@ -24,3 +24,10 @@ contextBridge.exposeInMainWorld('portalUpdates', {
   },
   restartToUpdate: ()=> ipcRenderer.invoke('update:restart')
 });
+contextBridge.exposeInMainWorld('portalZoom', {
+  step: (dir)=> ipcRenderer.invoke('zoom:step', dir),
+  reset: ()=> ipcRenderer.invoke('zoom:reset'),
+  onChange: (callback)=>{
+    ipcRenderer.on('zoom:changed', (_event, factor)=> callback(factor));
+  }
+});

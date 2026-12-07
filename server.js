@@ -4,13 +4,22 @@ const path = require('path');
 const { parseEnv, searchInvoices, invoicePayments, staffSignIn, kvGet, kvSet } = require('./invoice-lookup');
 
 const PORT = process.env.PORT || 5173;
+const HOSTED = !!(process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID);
+const HOST = (HOSTED || process.env.PORT) ? '0.0.0.0' : '127.0.0.1';
 const ROOT = __dirname;
 
-// Database settings live in .env (git-ignored, never packaged, never served).
-// The proxy keys stay on this server; the page only ever sees the looked-up values.
+// Database settings live in .env locally (git-ignored, never packaged, never served)
+// or in process.env when hosted on Railway. The proxy keys stay on this server.
+const DB_KEYS = [
+  'PG_PROXY_URL', 'PG_PROXY_DATABASE', 'PG_PROXY_TOKEN',
+  'NURUL_PG_PROXY_URL', 'NURUL_PG_PROXY_DATABASE', 'NURUL_PG_PROXY_TOKEN',
+];
 let ENV = {};
-try { ENV = parseEnv(fs.readFileSync(path.join(ROOT, '.env'), 'utf8')); }
-catch (e) { /* no .env: invoice search reports itself unavailable */ }
+for (const k of DB_KEYS) { if (process.env[k]) ENV[k] = process.env[k]; }
+for (const envFile of [path.join(ROOT, '..', '.env'), path.join(ROOT, '.env')]) {
+  try { ENV = Object.assign(ENV, parseEnv(fs.readFileSync(envFile, 'utf8'))); }
+  catch (e) { /* optional .env */ }
+}
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -94,4 +103,4 @@ http.createServer((req, res) => {
     });
     res.end(data);
   });
-}).listen(PORT, '127.0.0.1', () => console.log(`Eternalgy portal running at http://localhost:${PORT}`));
+}).listen(PORT, HOST, () => console.log(`Eternalgy portal running at http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`));

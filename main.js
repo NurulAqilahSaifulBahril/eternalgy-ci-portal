@@ -22,6 +22,42 @@ protocol.registerSchemesAsPrivileged([{
 let mainWindow = null;
 let updateDownloaded = null;   // holds the UpdateInfo once an update is ready
 
+const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+
+function applyZoom(wc, factor){
+  if(!wc || wc.isDestroyed()) return;
+  const clamped = Math.min(ZOOM_STEPS[ZOOM_STEPS.length - 1], Math.max(ZOOM_STEPS[0], factor));
+  wc.setZoomFactor(clamped);
+  wc.send('zoom:changed', clamped);
+}
+
+function stepZoom(wc, dir){
+  if(!wc || wc.isDestroyed()) return;
+  const cur = wc.getZoomFactor();
+  if(dir > 0){
+    const next = ZOOM_STEPS.find(z => z > cur + 0.005);
+    applyZoom(wc, next || ZOOM_STEPS[ZOOM_STEPS.length - 1]);
+  } else {
+    const prev = [...ZOOM_STEPS].reverse().find(z => z < cur - 0.005);
+    applyZoom(wc, prev || ZOOM_STEPS[0]);
+  }
+}
+
+function resetZoom(wc){
+  applyZoom(wc, 1);
+}
+
+function setupZoom(){
+  ipcMain.handle('zoom:step', (event, dir)=>{
+    stepZoom(event.sender, dir >= 0 ? 1 : -1);
+    return event.sender.getZoomFactor();
+  });
+  ipcMain.handle('zoom:reset', (event)=>{
+    resetZoom(event.sender);
+    return event.sender.getZoomFactor();
+  });
+}
+
 function resolveAsset(urlPath){
   // Map app://portal/<file> onto the packaged app directory, refusing anything
   // that tries to climb out of it.
@@ -50,6 +86,25 @@ function createWindow(){
 
   mainWindow.once('ready-to-show', ()=> mainWindow.show());
   mainWindow.loadURL(`${ORIGIN}/index.html`);
+
+  // Allow smooth keyboard zoom (Ctrl/Cmd + / = / Numpad+, - / Numpad-, 0 / Numpad0)
+  // across the main page and embedded iframes. Handled here rather than via hidden
+  // menu accelerators, which Windows does not fire reliably.
+  mainWindow.webContents.setVisualZoomLevelLimits(1, 3).catch(()=>{});
+  mainWindow.webContents.on('before-input-event', (event, input)=>{
+    if(input.type !== 'keyDown' || input.alt) return;
+    if(!input.control && !input.meta) return;
+    if(input.key === '+' || input.key === '=' || input.code === 'Equal' || input.code === 'NumpadAdd'){
+      event.preventDefault();
+      stepZoom(mainWindow.webContents, 1);
+    } else if(input.key === '-' || input.key === '_' || input.code === 'Minus' || input.code === 'NumpadSubtract'){
+      event.preventDefault();
+      stepZoom(mainWindow.webContents, -1);
+    } else if(input.key === '0' || (!input.shift && (input.code === 'Digit0' || input.code === 'Numpad0'))){
+      event.preventDefault();
+      resetZoom(mainWindow.webContents);
+    }
+  });
 
   // External links open in the real browser, never inside the app shell.
   mainWindow.webContents.setWindowOpenHandler(({ url })=>{
@@ -248,14 +303,12 @@ function buildMenu(){
     ]},
     { label: 'View', submenu: [
       { role: 'reload' }, { role: 'forceReload' }, { type: 'separator' },
-      { role: 'resetZoom' },
-      // Electron's default Zoom In accelerator is Ctrl+Plus, which on most keyboards
-      // needs Shift — so plain Ctrl + "=" / numpad "+" did nothing. Bind those too.
-      { role: 'zoomIn', accelerator: 'CommandOrControl+=' },
-      { role: 'zoomIn', accelerator: 'CommandOrControl+Plus', visible: false },
-      { role: 'zoomIn', accelerator: 'CommandOrControl+numadd', visible: false },
-      { role: 'zoomOut' },
-      { role: 'zoomOut', accelerator: 'CommandOrControl+numsub', visible: false },
+      // Keyboard shortcuts are handled in webContents before-input-event so Ctrl+=,
+      // Ctrl+Shift+= (+), Ctrl+Numpad+, Ctrl+-, Ctrl+Numpad-, and Ctrl+0 all work
+      // reliably on Windows without double-firing.
+      { label: 'Actual Size', accelerator: 'CommandOrControl+0', registerAccelerator: false, click: ()=> mainWindow && resetZoom(mainWindow.webContents) },
+      { label: 'Zoom In', accelerator: 'CommandOrControl+=', registerAccelerator: false, click: ()=> mainWindow && stepZoom(mainWindow.webContents, 1) },
+      { label: 'Zoom Out', accelerator: 'CommandOrControl+-', registerAccelerator: false, click: ()=> mainWindow && stepZoom(mainWindow.webContents, -1) },
       { type: 'separator' },
       { role: 'togglefullscreen' }, { role: 'toggleDevTools' }
     ]},
@@ -294,6 +347,7 @@ if(!app.requestSingleInstanceLock()){
     });
 
     buildMenu();
+    setupZoom();
     setupInvoiceLookup();
     setupStaffSignIn();
     setupSharedStorage();
