@@ -5,7 +5,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { autoUpdater } = require('electron-updater');
 const fs = require('node:fs');
-const { parseEnv, searchInvoices, invoicePayments, kvGet, kvSet, staffSignIn } = require('./invoice-lookup');
+const { parseEnv, searchInvoices, invoicePayments, kvGet, kvSet, kvList, kvKeyAllowed, KV_LIST_PREFIX, staffSignIn } = require('./invoice-lookup');
 
 // The renderer is served over a custom app:// scheme rather than file://.
 // That gives it a real, stable origin, so localStorage (where the whole
@@ -203,8 +203,16 @@ function dbEnv(){
 function setupSharedStorage(){
   // Shared portal data lives in NUrul_DB (public.portal_kv). Only offered when this PC has its keys.
   ipcMain.on('kv:enabled', e => { const v = dbEnv(); e.returnValue = !!(v.NURUL_PG_PROXY_URL && v.NURUL_PG_PROXY_DATABASE && v.NURUL_PG_PROXY_TOKEN); });
-  ipcMain.handle('kv:get', async (_e, key)=>({ value: await kvGet(dbEnv(), String(key)) }));
+  ipcMain.handle('kv:get', async (_e, key)=>{
+    if(!kvKeyAllowed(key)) throw new Error('Unknown key');
+    return { value: await kvGet(dbEnv(), String(key)) };
+  });
+  ipcMain.handle('kv:list', async (_e, prefix)=>{
+    if(prefix !== KV_LIST_PREFIX) throw new Error('Unknown prefix');
+    return kvList(dbEnv(), prefix);
+  });
   ipcMain.handle('kv:set', async (_e, key, value)=>{
+    if(!kvKeyAllowed(key)) throw new Error('Unknown key');
     if(typeof value !== 'string' || value.length > 40 * 1024 * 1024) throw new Error('Value too large');
     return kvSet(dbEnv(), String(key), value, require('node:os').userInfo().username);
   });

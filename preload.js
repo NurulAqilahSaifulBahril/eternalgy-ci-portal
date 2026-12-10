@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('portalData', {
 if(ipcRenderer.sendSync('kv:enabled')){
   contextBridge.exposeInMainWorld('storage', {
     get: (key)=> ipcRenderer.invoke('kv:get', String(key)),
+    list: (prefix)=> ipcRenderer.invoke('kv:list', String(prefix)),
     set: (key, value)=> ipcRenderer.invoke('kv:set', String(key), String(value))
   });
 }

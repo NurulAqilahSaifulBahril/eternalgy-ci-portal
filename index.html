@@ -1021,6 +1021,7 @@ const EG_KV = (function(){
     if(queue.size && !api.failed) flush();
   }
   function schedule(){ if(!timer) timer = setTimeout(()=>{ timer = null; flush(); }, 60); }
+  function changed(k){ if(api.onChange){ try{ api.onChange(k); }catch(e){} } }   // the shared proposal library listens here
 
   api.storage = {
     getItem(k){ return mem.has(k) ? mem.get(k) : null; },
@@ -1028,11 +1029,13 @@ const EG_KV = (function(){
       v = String(v);
       if(persistent){ if(api.failed) throw api.failed; mem.set(k, v); queue.set(k, v); schedule(); }
       else { window.localStorage.setItem(k, v); mem.set(k, v); }   // IndexedDB unavailable: old behaviour
+      changed(k);
     },
     removeItem(k){
       mem.delete(k);
       if(persistent){ queue.set(k, undefined); schedule(); }
       else { try{ window.localStorage.removeItem(k); }catch(e){} }
+      changed(k);
     },
     key(i){ const a = Array.from(mem.keys()); return i < a.length ? a[i] : null; },
     get length(){ return mem.size; }
@@ -1066,6 +1069,150 @@ const EG_KV = (function(){
   return api;
 })();
 window.EG_KV = EG_KV;   // the embedded generator reaches the same store through window.parent
+
+/* ---------------------------------------------------------
+   SHARED PROPOSAL LIBRARY — every proposal saved in the Proposal Generator is also kept in
+   NUrul_DB (portal_kv), so every user sees the same Library (same count) and anyone can open and
+   edit any proposal, whoever created it. One row per proposal, so two people saving different
+   proposals never overwrite each other; on the same proposal the newest save wins.
+     eg_prop_v2:<id>  = the proposal itself (same JSON the generator keeps locally)
+     eg_pmeta_v2:<id> = its Library row {id, client, ref, status, kwp, price, created, updated, rev, by, deleted}
+   It works underneath the generator (through EG_KV), so a new generator drop needs no change here.
+   The master track record, default warranty / images and cost template stay per PC.
+--------------------------------------------------------- */
+const PROPSYNC = (function(){
+  const IDX = 'eg_index_v2', PROP = 'eg_prop_v2:', META = 'eg_pmeta_v2:', BOOK = 'eg_psync_v2';
+  const ID_RE = /^[A-Za-z0-9]{1,40}$/;
+  const S = ()=> EG_KV.storage;
+  let book = null, running = null, again = false, kickT = null, started = false;
+
+  const enabled = ()=> !!(EG_KV.ready && window.storage && typeof window.storage.list === 'function' && !sharedProblem);
+  function hash(s){ s = String(s || ''); let h = 0x811c9dc5; for(let i = 0; i < s.length; i++){ h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36) + '.' + s.length.toString(36); }
+  function readIdx(){ const raw = S().getItem(IDX); if(raw == null) return []; const a = JSON.parse(raw); if(!Array.isArray(a)) throw new Error('bad index'); return a; }
+  function loadBook(){ if(!book){ try{ book = JSON.parse(S().getItem(BOOK)) || {}; }catch(e){ book = {}; } } return book; }
+  function saveBook(){ try{ S().setItem(BOOK, JSON.stringify(book)); }catch(e){} }
+  const sigOf = m => JSON.stringify([m.client || '', m.ref || '', m.status || 'Draft', m.kwp || 0, m.price || 0]);
+  function frame(){ const f = document.getElementById('proposalGenFrame'), w = f && f.contentWindow; return (w && w.EGP && w.EGP.ready) ? w : null; }
+  function typing(w){ const a = w.document.activeElement; return !!a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT' || a.isContentEditable); }
+
+  // This PC -> shared: proposals whose content or Library row changed here since the last sync, and deletions.
+  async function push(){
+    loadBook();
+    const idx = readIdx(), live = new Set();
+    try{
+      for(const m of idx){
+        if(!m || !ID_RE.test(String(m.id))) continue;
+        live.add(m.id);
+        let b = book[m.id];
+        if(!b || b.deleted) b = book[m.id] = {};       // new here, or brought back with Undo: send it
+        let sent = false;
+        if(!b.rev || b.updated !== m.updated){
+          const raw = S().getItem(PROP + m.id);
+          if(raw == null) continue;
+          const rev = hash(raw);
+          if(rev !== b.rev){ await window.storage.set(PROP + m.id, raw, true); b.rev = rev; sent = true; }
+          b.updated = m.updated;
+        }
+        const sig = sigOf(m);
+        if(sent || sig !== b.sig){
+          await window.storage.set(META + m.id, JSON.stringify({ id:m.id, client:m.client || '', ref:m.ref || '', status:m.status || 'Draft',
+            kwp:m.kwp || 0, price:m.price || 0, created:m.created || Date.now(), updated:m.updated || Date.now(), rev:b.rev,
+            by: (typeof currentUserName === 'function' ? currentUserName() : '') }), true);
+          b.sig = sig;
+        }
+      }
+      for(const id of Object.keys(book)){
+        if(live.has(id) || book[id].deleted || !book[id].rev) continue;
+        await window.storage.set(META + id, JSON.stringify({ id, deleted:true, updated:Date.now(), by: (typeof currentUserName === 'function' ? currentUserName() : '') }), true);
+        await window.storage.set(PROP + id, '', true);   // free the space; the row above is what everyone reads
+        book[id] = { deleted:true };
+      }
+    } finally { saveBook(); }
+  }
+
+  // Shared -> this PC: new and changed proposals, Library row changes (status, client...), deletions.
+  async function pull(){
+    loadBook();
+    const rows = await window.storage.list(META);
+    const byId = new Map(readIdx().map(m => [m.id, m]));
+    const w = frame(), openId = w ? w.EGP.currentId() : null;
+    const removed = new Set(), rowsIn = new Map();
+    let reopen = false, openGone = false;
+    try{
+      for(const r of (Array.isArray(rows) ? rows : [])){
+        let m; try{ m = JSON.parse(r.value); }catch(e){ continue; }
+        if(!m || !ID_RE.test(String(m.id)) || r.key !== META + m.id) continue;
+        const id = m.id, b = book[id] || {}, local = byId.get(id);
+        if(m.deleted){
+          if(local){
+            if(id === openId && typing(w)) continue;          // try again once they leave the field
+            S().removeItem(PROP + id); removed.add(id);
+            if(id === openId) openGone = true;
+          }
+          book[id] = { deleted:true };
+          continue;
+        }
+        const contentNew = !local || m.rev !== b.rev;
+        if(contentNew){
+          if(id === openId && typing(w)) continue;
+          const res = await window.storage.get(PROP + id, true);
+          const raw = res && res.value;
+          if(!raw) continue;
+          S().setItem(PROP + id, raw);
+          if(id === openId) reopen = true;
+        }
+        if(contentNew || sigOf(m) !== b.sig){
+          const row = local || { id };
+          Object.assign(row, { client:m.client || '', ref:m.ref || '', status:m.status || 'Draft', kwp:m.kwp || 0, price:m.price || 0,
+            created:m.created || row.created || Date.now(), updated:m.updated || Date.now() });
+          rowsIn.set(id, row);
+          book[id] = { rev: contentNew ? m.rev : b.rev, sig: sigOf(m), updated: row.updated };
+        }
+      }
+    } finally {
+      // Re-read the index here (no waiting in between) so a save made while we were downloading is kept.
+      if(removed.size || rowsIn.size){
+        const idx = readIdx().filter(m => !removed.has(m.id));
+        rowsIn.forEach((row, id)=>{ const cur = idx.find(m => m.id === id); if(cur) Object.assign(cur, row); else idx.push(row); });
+        S().setItem(IDX, JSON.stringify(idx));
+      }
+      saveBook();
+    }
+    const idxChanged = removed.size > 0 || rowsIn.size > 0;
+    if(!w) return;
+    try{
+      if(openGone){ w.bootProposals(); w.afterSwitch(); }        // the open proposal was deleted by someone else
+      else if(reopen){ w.loadProposal(openId); w.afterSwitch(); } // someone else saved the open proposal: show their version
+      else if(idxChanged){
+        w.updateHeader();
+        const pm = w.document.getElementById('pmModal');
+        if(pm && pm.style.display === 'flex') w.renderManager();
+      }
+    }catch(e){}
+  }
+
+  function run(){
+    if(!enabled()) return Promise.resolve();
+    if(running){ again = true; return running; }
+    running = (async ()=>{
+      try{ do{ again = false; await push(); await pull(); }while(again); }
+      catch(e){ /* offline or database busy: the next round retries */ }
+      finally{ running = null; }
+    })();
+    return running;
+  }
+  function kick(){ clearTimeout(kickT); kickT = setTimeout(run, 1500); }
+  return {
+    run,
+    start(){
+      if(started) return run();
+      started = true;
+      EG_KV.onChange = k => { if(k === IDX || k.indexOf(PROP) === 0) kick(); };
+      setInterval(()=>{ if(document.visibilityState !== 'hidden') run(); }, 10000);
+      return run();
+    }
+  };
+})();
 
 let sharedProblem = '';       // '' = fine | 'unreachable' = database did not answer | 'nokeys' = this PC has no database keys
 let storageAvailable = false; // true only when window.storage (live cross-user sync) works
@@ -2579,7 +2726,9 @@ function whenGenReady(cb){
 function mountProposalGenerator(){
   if(proposalGenMounted) return;
   proposalGenMounted = true;
-  EG_KV.init().then(()=>{
+  EG_KV.init()
+  .then(()=> Promise.race([PROPSYNC.run(), new Promise(r => setTimeout(r, 6000))]))   // open with the shared Library when it answers quickly
+  .then(()=>{
   const bin = atob(PROPOSAL_GEN_B64);
   const html = new TextDecoder('utf-8').decode(Uint8Array.from(bin, c => c.charCodeAt(0)));
   const f = document.createElement('iframe');
@@ -8624,6 +8773,7 @@ async function installBrowserSharedStorage(){
     if(!j || !j.enabled) return;
     window.storage = {
       get: async (key) => { const r = await fetch('/api/kv?key=' + encodeURIComponent(key)); if(!r.ok) throw new Error('kv get'); return r.json(); },
+      list: async (prefix) => { const r = await fetch('/api/kv/list?prefix=' + encodeURIComponent(prefix)); if(!r.ok) throw new Error('kv list'); return (await r.json()).rows || []; },
       set: async (key, value) => { const r = await fetch('/api/kv', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ key, value }) }); if(!r.ok) throw new Error('kv set'); return r.json(); }
     };
   }catch(e){ /* server without NUrul_DB keys: stay local-only */ }
@@ -8638,6 +8788,7 @@ async function installBrowserSharedStorage(){
   ensureDefaultAdmin();
   if(!found || state.users.length !== before) saveSharedState();
   setSyncStatus(true);
+  PROPSYNC.start();   // shared Proposal Library: same proposals for every user
 
   currentUser = restoreSession();
   auditSnapshot = takeAuditSnapshot();

@@ -244,6 +244,16 @@ async function kvSet(env, key, value, who) {
     [String(key).slice(0, 200), String(value), String(who || '').slice(0, 100)]);
   return true;
 }
+// Rows whose key starts with prefix (the shared proposal library's small index rows).
+async function kvList(env, prefix) {
+  await kvEnsure(env);
+  return proxyQuery(...nurul(env), 'select key, value from public.portal_kv where left(key, length($1)) = $1 order by key',
+    [String(prefix || '').slice(0, 200)]);
+}
+// The only keys the page may read or write: the portal state, and the shared proposal library
+// (eg_prop_v2:<id> = one proposal, eg_pmeta_v2:<id> = its library row).
+const KV_LIST_PREFIX = 'eg_pmeta_v2:';
+const kvKeyAllowed = key => /^(solarops_state_v1|eg_(prop|pmeta)_v2:[A-Za-z0-9]{1,40})$/.test(String(key || ''));
 
 // Sign-in by phone number against the staff table (NUrul_DB public."user"). Runs in the server / Electron
 // main process only; the page gets back just { allowed, name } — never the token or any other column.
@@ -274,4 +284,4 @@ async function staffSignIn(env, rawPhone) {
   }
 }
 
-module.exports = { parseEnv, searchInvoices, invoicePayments, kvGet, kvSet, staffSignIn };
+module.exports = { parseEnv, searchInvoices, invoicePayments, kvGet, kvSet, kvList, kvKeyAllowed, KV_LIST_PREFIX, staffSignIn };

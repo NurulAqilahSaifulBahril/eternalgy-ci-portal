@@ -1,7 +1,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { parseEnv, searchInvoices, invoicePayments, staffSignIn, kvGet, kvSet } = require('./invoice-lookup');
+const { parseEnv, searchInvoices, invoicePayments, staffSignIn, kvGet, kvSet, kvList, kvKeyAllowed, KV_LIST_PREFIX } = require('./invoice-lookup');
 
 const PORT = process.env.PORT || 5173;
 const HOSTED = !!(process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID);
@@ -33,9 +33,8 @@ const TYPES = {
 };
 
 // Shared portal data, same table the desktop app uses (NUrul_DB public.portal_kv), so the browser
-// version and the installed app always show the same accounts and records. Only the portal's own
-// state key is served, and only to this computer (the server listens on 127.0.0.1).
-const SHARED_KEYS = new Set(['solarops_state_v1']);
+// version and the installed app always show the same accounts, records and proposal library.
+// Only the portal's own keys are served (kvKeyAllowed in invoice-lookup.js).
 const kvEnabled = () => !!(ENV.NURUL_PG_PROXY_URL && ENV.NURUL_PG_PROXY_DATABASE && ENV.NURUL_PG_PROXY_TOKEN);
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
@@ -66,18 +65,25 @@ http.createServer((req, res) => {
     return;
   }
   if (rel === '/api/kv/enabled') { sendJson(res, 200, { enabled: kvEnabled() }); return; }
+  if (rel === '/api/kv/list') {
+    if (!kvEnabled()) { sendJson(res, 503, { error: 'NUrul_DB is not set up on this PC.' }); return; }
+    const prefix = new URL(req.url, 'http://x').searchParams.get('prefix') || '';
+    if (prefix !== KV_LIST_PREFIX) { sendJson(res, 403, { error: 'Unknown prefix' }); return; }
+    kvList(ENV, prefix).then(rows => sendJson(res, 200, { rows })).catch(() => sendJson(res, 502, { error: 'NUrul_DB unreachable' }));
+    return;
+  }
   if (rel === '/api/kv') {
     if (!kvEnabled()) { sendJson(res, 503, { error: 'NUrul_DB is not set up on this PC.' }); return; }
     if (req.method === 'GET') {
       const key = new URL(req.url, 'http://x').searchParams.get('key') || '';
-      if (!SHARED_KEYS.has(key)) { sendJson(res, 403, { error: 'Unknown key' }); return; }
+      if (!kvKeyAllowed(key)) { sendJson(res, 403, { error: 'Unknown key' }); return; }
       kvGet(ENV, key).then(v => sendJson(res, 200, { value: v })).catch(() => sendJson(res, 502, { error: 'NUrul_DB unreachable' }));
       return;
     }
     if (req.method === 'POST') {
       readBody(req, 40 * 1024 * 1024).then(text => {
         const { key, value } = JSON.parse(text || '{}');
-        if (!SHARED_KEYS.has(key) || typeof value !== 'string') { sendJson(res, 400, { error: 'Bad request' }); return; }
+        if (!kvKeyAllowed(key) || typeof value !== 'string') { sendJson(res, 400, { error: 'Bad request' }); return; }
         return kvSet(ENV, key, value, 'browser:' + require('os').userInfo().username).then(() => sendJson(res, 200, { ok: true }));
       }).catch(() => sendJson(res, 502, { error: 'Save failed' }));
       return;
