@@ -215,6 +215,55 @@ async function searchInvoices(env, rawQuery) {
   }
 }
 
+// Sales Pipeline import: Commercial/Factory invoices dated 2026 onward. The query is read-only;
+// the portal writes the resulting deal records to its own shared portal_kv state only.
+async function commercialInvoices(env) {
+  const { PG_PROXY_URL: url, PG_PROXY_DATABASE: db, PG_PROXY_TOKEN: token } = env || {};
+  if (!url || !db || !token) return { status: 503, body: { error: 'Invoice import is not set up on this PC.', notConfigured: true } };
+  const sql = [
+    'select i.bubble_id, i.id::text as invoice_id, i.invoice_number, c.name as customer_name, c.phone,',
+    "  coalesce(nullif(trim(s.email), ''), nullif(trim(c.email), '')) as email,",
+    "  coalesce(nullif(trim(s.installation_address), ''), nullif(concat_ws(', ', nullif(trim(c.address), ''), nullif(trim(concat_ws(' ', nullif(trim(c.postcode), ''), nullif(trim(c.city), ''))), ''), nullif(trim(c.state), '')), '')) as project_address,",
+    '  coalesce(a.name, user_agent.name, agent_user.name) as agent_name,',
+    '  i.total_amount, i.panel_qty, i.panel_rating, pkg.description as package_text,',
+    '  coalesce(nullif(s.system_size_in_form_kwp, 0), nullif(s.system_size, 0)) as seda_kwp,',
+    "  (i.invoice_date at time zone 'Asia/Kuala_Lumpur')::date::text as inv_date,",
+    "  coalesce((i.\"1st_payment_date\" at time zone 'Asia/Kuala_Lumpur')::date::text, pay.first_pay::text) as first_pay,",
+    '  pay.paid as paid_amount, pay.last_pay, i.customer_segment,',
+    "  cardinality(coalesce(i.linked_roof_image, '{}'::text[])) > 0 as roof_image,",
+    "  cardinality(coalesce(i.site_assessment_image, '{}'::text[])) > 0 as site_assessment,",
+    "  cardinality(coalesce(i.pv_system_drawing, '{}'::text[])) > 0 as pv_system_drawing,",
+    "  (cardinality(coalesce(s.drawing_engineering_seda_pdf, '{}'::text[])) > 0 or nullif(trim(coalesce(s.drawing_engineer_seda_done, '')), '') is not null) as engineering_drawing",
+    'from public.invoice i',
+    'left join lateral (select ii.description from public.invoice_item ii where ii.linked_invoice = i.bubble_id and ii.is_a_package = true order by ii.sort nulls last, ii.id limit 1) pkg on true',
+    'left join lateral (select sum(p.amount) as paid, min((p.payment_date::timestamptz at time zone \'Asia/Kuala_Lumpur\')::date) as first_pay, max((p.payment_date::timestamptz at time zone \'Asia/Kuala_Lumpur\')::date)::text as last_pay from public.payment p where p.linked_invoice = i.bubble_id) pay on true',
+    'left join public.customer c on c.customer_id = i.linked_customer',
+    'left join public.agent a on a.linked_user_login = i.linked_agent or a.bubble_id = i.linked_agent',
+    'left join public."user" agent_user on agent_user.bubble_id = i.linked_agent',
+    'left join public.agent user_agent on user_agent.bubble_id = agent_user.linked_agent_profile',
+    'left join public.seda_registration s on s.bubble_id = i.linked_seda_registration',
+    "where coalesce(i.is_deleted, false) = false and i.invoice_date >= timestamp with time zone '2026-01-01 00:00:00+08' and lower(trim(coalesce(i.customer_segment, ''))) in ('commercial', 'factory')",
+    'order by i.invoice_date, i.invoice_number',
+  ].join('\n');
+  try {
+    const rows = await proxyQuery(url, db, token, sql, []);
+    const install = await installationInfo(env, rows);
+    return { status: 200, body: { invoices: rows.map(x => {
+      const j = install[x.bubble_id] || install[x.invoice_id] || {};
+      return {
+        sourceInvoiceId: String(x.bubble_id || x.invoice_id || ''), invoiceId: String(x.invoice_id || ''),
+        invoiceNumber: String(x.invoice_number || ''), customerName: String(x.customer_name || '').trim(),
+        phone: String(x.phone || '').trim(), email: String(x.email || '').trim(), address: String(x.project_address || '').trim(),
+        agent: String(x.agent_name || '').trim(), projectAmount: Number(x.total_amount) || 0, kw: systemKwp(x) || 0,
+        invoiceDate: x.inv_date ? String(x.inv_date).slice(0,10) : '', firstPaymentDate: x.first_pay ? String(x.first_pay).slice(0,10) : '',
+        paidAmount: Number(x.paid_amount) || 0, lastPaymentDate: x.last_pay ? String(x.last_pay).slice(0,10) : '',
+        customerSegment: String(x.customer_segment || ''), installationDate: j.date || '', installationComplete: !!j.complete,
+        documents: { roofImage: !!x.roof_image, siteAssessment: !!x.site_assessment, pvSystemDrawing: !!x.pv_system_drawing, engineeringDrawing: !!x.engineering_drawing },
+      };
+    }) } };
+  } catch (e) { return { status: 502, body: { error: 'C&I invoice import failed: ' + e.message } }; }
+}
+
 
 // Shared portal data in NUrul_DB: one table of its own (public.portal_kv). Never touches the
 // Installation System's tables. Keys are the portal's storage keys; values are the JSON text.
@@ -284,4 +333,4 @@ async function staffSignIn(env, rawPhone) {
   }
 }
 
-module.exports = { parseEnv, searchInvoices, invoicePayments, kvGet, kvSet, kvList, kvKeyAllowed, KV_LIST_PREFIX, staffSignIn };
+module.exports = { parseEnv, searchInvoices, commercialInvoices, invoicePayments, kvGet, kvSet, kvList, kvKeyAllowed, KV_LIST_PREFIX, staffSignIn };

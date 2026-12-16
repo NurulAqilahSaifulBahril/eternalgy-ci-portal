@@ -1,7 +1,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { parseEnv, searchInvoices, invoicePayments, staffSignIn, kvGet, kvSet, kvList, kvKeyAllowed, KV_LIST_PREFIX } = require('./invoice-lookup');
+const { parseEnv, searchInvoices, commercialInvoices, invoicePayments, staffSignIn, kvGet, kvSet, kvList, kvKeyAllowed, KV_LIST_PREFIX } = require('./invoice-lookup');
 
 const PORT = process.env.PORT || 5173;
 const HOSTED = !!(process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID);
@@ -55,6 +55,10 @@ http.createServer((req, res) => {
   if (rel === '/api/invoices') {
     const q = new URL(req.url, 'http://x').searchParams.get('q') || '';
     searchInvoices(ENV, q).then(r => sendJson(res, r.status, r.body));
+    return;
+  }
+  if (rel === '/api/ci-invoices') {
+    commercialInvoices(ENV).then(r => sendJson(res, r.status, r.body));
     return;
   }
   if (rel === '/api/invoice-payments' && req.method === 'POST') {

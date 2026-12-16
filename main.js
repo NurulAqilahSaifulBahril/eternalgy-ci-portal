@@ -5,7 +5,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { autoUpdater } = require('electron-updater');
 const fs = require('node:fs');
-const { parseEnv, searchInvoices, invoicePayments, kvGet, kvSet, kvList, kvKeyAllowed, KV_LIST_PREFIX, staffSignIn } = require('./invoice-lookup');
+const { parseEnv, searchInvoices, commercialInvoices, invoicePayments, kvGet, kvSet, kvList, kvKeyAllowed, KV_LIST_PREFIX, staffSignIn } = require('./invoice-lookup');
 
 // The renderer is served over a custom app:// scheme rather than file://.
 // That gives it a real, stable origin, so localStorage (where the whole
@@ -223,6 +223,10 @@ function setupStaffSignIn(){
 }
 
 function setupInvoiceLookup(){
+  ipcMain.handle('invoices:commercial', async ()=>{
+    const r = await commercialInvoices(dbEnv());
+    return { ok: r.status === 200, ...r.body };
+  });
   ipcMain.handle('invoices:payments', async (_event, p)=>{
     const r = await invoicePayments(dbEnv(), p && p.numbers, p && p.names);
     return { ok: r.status === 200, ...r.body };
